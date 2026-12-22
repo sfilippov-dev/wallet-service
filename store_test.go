@@ -52,7 +52,6 @@ func TestStore(t *testing.T) {
 		t.Fatalf("failed withdrawal created a wallet: %v", err)
 	}
 
-	// Race the first insert too. Only 33 of the 100 withdrawals can succeed.
 	for _, tc := range []struct {
 		op              string
 		amount, balance int64
