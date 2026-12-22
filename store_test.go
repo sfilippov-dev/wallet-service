@@ -36,35 +36,72 @@ func TestStore(t *testing.T) {
 	defer db.Exec("DELETE FROM wallets WHERE id=$1", key)
 	s := store{db}
 	ctx := context.Background()
-	if _, e := s.change(ctx, key, "WITHDRAW", 1); e != sql.ErrNoRows {
-		t.Fatal(e)
+	assertBalance := func(want int64) {
+		t.Helper()
+		if got, err := s.balance(ctx, key); err != nil || got != want {
+			t.Fatalf("balance = %d, %v, want %d", got, err, want)
+		}
 	}
-	for _, op := range []string{"DEPOSIT", "WITHDRAW"} {
+	if _, err := s.balance(ctx, key); err != sql.ErrNoRows {
+		t.Fatalf("missing balance: got %v, want sql.ErrNoRows", err)
+	}
+	if _, err := s.change(ctx, key, "WITHDRAW", 1); err != sql.ErrNoRows {
+		t.Fatalf("missing withdrawal: got %v, want sql.ErrNoRows", err)
+	}
+	if _, err := s.balance(ctx, key); err != sql.ErrNoRows {
+		t.Fatalf("failed withdrawal created a wallet: %v", err)
+	}
+
+	// Race the first insert too. Only 33 of the 100 withdrawals can succeed.
+	for _, tc := range []struct {
+		op              string
+		amount, balance int64
+		conflicts       int
+	}{
+		{"DEPOSIT", 1, 100, 0},
+		{"WITHDRAW", 3, 1, 67},
+	} {
+		start := make(chan struct{})
+		results := make(chan error, 100)
 		var w sync.WaitGroup
-		for range 100 {
+		for range cap(results) {
 			w.Go(func() {
-				_, e := s.change(ctx, key, op, 1)
-				if e != nil {
-					t.Error(e)
-				}
+				<-start
+				_, err := s.change(ctx, key, tc.op, tc.amount)
+				results <- err
 			})
 		}
+		close(start)
 		w.Wait()
-		want := int64(100)
-		if op == "WITHDRAW" {
-			want = 0
+		close(results)
+		conflicts := 0
+		for err := range results {
+			switch err {
+			case nil:
+			case conflict:
+				conflicts++
+			default:
+				t.Fatalf("%s: %v", tc.op, err)
+			}
 		}
-		if n, e := s.balance(ctx, key); n != want || e != nil {
-			t.Fatal(n, e)
+		if conflicts != tc.conflicts {
+			t.Fatalf("%s: got %d conflicts, want %d", tc.op, conflicts, tc.conflicts)
 		}
+		assertBalance(tc.balance)
 	}
-	if _, e := s.change(ctx, key, "WITHDRAW", 1); e != conflict {
-		t.Fatal(e)
+	if _, err := s.change(ctx, key, "WITHDRAW", 2); err != conflict {
+		t.Fatalf("insufficient funds: got %v, want conflict", err)
 	}
-	if _, e := s.change(ctx, key, "DEPOSIT", math.MaxInt64); e != nil {
-		t.Fatal(e)
+	assertBalance(1)
+	if got, err := s.change(ctx, key, "WITHDRAW", 1); err != nil || got != 0 {
+		t.Fatalf("withdraw exact balance: got %d, %v", got, err)
 	}
-	if _, e := s.change(ctx, key, "DEPOSIT", 1); e != conflict {
-		t.Fatal(e)
+	assertBalance(0)
+	if got, err := s.change(ctx, key, "DEPOSIT", math.MaxInt64); err != nil || got != math.MaxInt64 {
+		t.Fatalf("deposit to limit: got %d, %v", got, err)
 	}
+	if _, err := s.change(ctx, key, "DEPOSIT", 1); err != conflict {
+		t.Fatalf("overflow: got %v, want conflict", err)
+	}
+	assertBalance(math.MaxInt64)
 }

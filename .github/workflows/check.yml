@@ -1,0 +1,36 @@
+name: Wallet
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: wallet-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci_only
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      TEST_DSN: postgres://postgres:ci_only@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - shell: bash
+        run: |
+          set -eo pipefail
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -p 1 -parallel 1 -count=1 -v ./... | tee "$RUNNER_TEMP/tests.log"
+          if grep -qE '^[[:space:]]*--- SKIP:' "$RUNNER_TEMP/tests.log"; then
+            echo "::error::Integration tests must run in CI"
+            exit 1
+          fi
+          grep -q '^--- PASS: TestStore ' "$RUNNER_TEMP/tests.log"
