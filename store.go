@@ -24,7 +24,7 @@ func (s store) change(ctx context.Context, id, op string, amount int64) (int64, 
 ON CONFLICT(id) DO UPDATE SET balance=wallets.balance+EXCLUDED.balance
 WHERE wallets.balance<=9223372036854775807-EXCLUDED.balance RETURNING balance`
 	if op == "WITHDRAW" {
-		// Lock and classify missing vs insufficient in the same statement.
+		// A separate existence check could observe a concurrent first deposit.
 		q = `WITH locked AS (SELECT id,balance FROM wallets WHERE id=$1 FOR UPDATE),
 changed AS (UPDATE wallets w SET balance=l.balance-$2 FROM locked l
 WHERE w.id=l.id AND l.balance >= $2 RETURNING w.balance)

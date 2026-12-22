@@ -124,7 +124,35 @@ func routes(s wallets) http.Handler {
 	})
 }
 
+func healthcheck(base string) error {
+	const id = "00000000-0000-0000-0000-000000000000"
+	client := http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(base + "/api/v1/wallets/" + id)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		WalletID string `json:"walletId"`
+		Error    string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return err
+	}
+	if (resp.StatusCode == 404 && result.Error == "wallet not found") ||
+		(resp.StatusCode == 200 && result.WalletID == id) {
+		return nil
+	}
+	return errors.New("wallet API not ready")
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		if err := healthcheck("http://127.0.0.1" + os.Getenv("HTTP_ADDR")); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	for key, source := range map[string]string{
 		"PGUSER":     "POSTGRES_USER",
 		"PGPASSWORD": "POSTGRES_PASSWORD",
