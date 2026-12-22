@@ -9,20 +9,11 @@ permissions:
   contents: read
 concurrency:
   group: wallet-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: false
+  queue: max
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 12
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: ci_only
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
-    env:
-      TEST_DSN: postgres://postgres:ci_only@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,57 +21,13 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
-      - name: Check formatting, vet and run race tests against PostgreSQL
-        shell: bash
-        run: |
-          files=$(gofmt -l .)
-          test -z "$files" || { echo "$files"; exit 1; }
-          go vet -tags load -p 1 ./...
-          go test -race -p 1 -parallel 1 -count=1 -v ./... | tee "$RUNNER_TEMP/tests.log"
-          if grep -qE '^[[:space:]]*--- SKIP:' "$RUNNER_TEMP/tests.log"; then
-            echo "::error::Integration tests must run in CI"
-            exit 1
-          fi
-          grep -q '^--- PASS: TestStore ' "$RUNNER_TEMP/tests.log"
-          grep -q '^--- PASS: TestAPI ' "$RUNNER_TEMP/tests.log"
-      - name: Build and exercise the Compose stack
-        shell: bash
-        run: |
-          cp config.env.example config.env
-          docker compose --env-file config.env config --quiet
-          docker compose --env-file config.env up --build --wait
-          go test -tags load -p 1 -parallel 1 -count=1 -v -run '^TestLoad$' . | tee "$RUNNER_TEMP/load.log"
-          grep -q '^--- PASS: TestLoad ' "$RUNNER_TEMP/load.log"
+      - name: Check Go, PostgreSQL, load and persistence
+        run: bash check.sh
       - name: Save the verified image
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          docker tag "$(docker compose --env-file config.env images -q api)" wallet:checked
           docker save wallet:checked | gzip > "$RUNNER_TEMP/wallet.tar.gz"
-      - name: Recreate containers and verify the same wallet
-        shell: bash
-        run: |
-          query() {
-            docker compose --env-file config.env exec -T db sh -ec \
-              'PGPASSWORD="$POSTGRES_PASSWORD" psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "$1"
-          }
-          # PostgreSQL statistics can lag behind committed writes.
-          for i in {1..10}; do
-            counts=$(query "SELECT n_tup_ins,n_tup_upd,n_tup_del FROM pg_stat_user_tables WHERE relname='wallets'")
-            if [[ "$counts" == '1|30000|0' ]]; then break; fi
-            sleep 1
-          done
-          echo "PostgreSQL inserts|updates|deletes = $counts"
-          test "$counts" = '1|30000|0'
-          sql="SELECT id FROM wallets WHERE balance = 45000"
-          id=$(query "$sql")
-          [[ "$id" =~ ^[0-9a-f-]{36}$ ]]
-          docker compose --env-file config.env down
-          docker compose --env-file config.env up --wait
-          restored=$(query "$sql")
-          test "$restored" = "$id"
-          curl --retry 5 --retry-connrefused -fsS "http://127.0.0.1:8080/api/v1/wallets/$id" |
-            jq -e --arg id "$id" '.walletId == $id and .balance == 45000'
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
@@ -88,10 +35,6 @@ jobs:
           path: ${{ runner.temp }}/wallet.tar.gz
           if-no-files-found: error
           retention-days: 1
-      - if: failure()
-        run: docker compose logs
-      - if: always()
-        run: docker compose down -v
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: verify
