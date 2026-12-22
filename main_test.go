@@ -5,34 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
 
 func TestAPI(t *testing.T) {
-	dsn := os.Getenv("TEST_DSN")
-	if dsn == "" {
-		t.Skip("set TEST_DSN for integration test")
-	}
-	db, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ddl, err := os.ReadFile("db/schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(string(ddl)); err != nil {
-		t.Fatal(err)
-	}
-	var key string
-	if err := db.QueryRow("SELECT gen_random_uuid()").Scan(&key); err != nil {
-		t.Fatal(err)
-	}
-	defer db.Exec("DELETE FROM wallets WHERE id=$1", key)
-	h := routes(store{db})
+	s, key := testWallet(t)
+	db := s.db
+	h := routes(s)
 	get := "/api/v1/wallets/" + key
 	post := "/api/v1/wallet"
 	deposit := fmt.Sprintf(`{"valletId":%q,"operationType":"DEPOSIT","amount":1000}`, key)

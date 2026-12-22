@@ -9,8 +9,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -153,30 +155,51 @@ func main() {
 		}
 		return
 	}
-	for key, source := range map[string]string{
-		"PGUSER":     "POSTGRES_USER",
-		"PGPASSWORD": "POSTGRES_PASSWORD",
-		"PGDATABASE": "POSTGRES_DB",
-	} {
-		if err := os.Setenv(key, os.Getenv(source)); err != nil {
-			log.Fatal(err)
-		}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
 	}
-	db, err := sql.Open("postgres", "")
+}
+
+func run(ctx context.Context) error {
+	db, err := openDatabase("")
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	db.SetMaxOpenConns(12)
-	db.SetMaxIdleConns(12)
-	if err := db.Ping(); err != nil {
-		log.Fatal(err)
+	defer db.Close()
+	startup, cancel := context.WithTimeout(ctx, dbTimeout)
+	var superuser bool
+	err = db.QueryRowContext(startup, "SELECT rolsuper FROM pg_roles WHERE rolname=current_user").Scan(&superuser)
+	cancel()
+	if err != nil {
+		return err
 	}
-	srv := http.Server{
+	if superuser {
+		return errors.New("the API requires a non-superuser database role")
+	}
+	srv := &http.Server{
 		Addr:              os.Getenv("HTTP_ADDR"),
 		Handler:           routes(store{db}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	log.Fatal(srv.ListenAndServe())
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.ListenAndServe() }()
+	select {
+	case err := <-stopped:
+		return err
+	case <-ctx.Done():
+		drain, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(drain); err != nil {
+			srv.Close()
+			return err
+		}
+		if err := <-stopped; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
 }
